@@ -91,7 +91,7 @@ public class ChatService : IDisposable
         // Only launch if there's no browser running yet
         if (_playwright == null)
         {
-            _playwright = await Playwright.CreateAsync();
+            var playwright = await Playwright.CreateAsync();
 
             var chromeArgs = new System.Collections.Generic.List<string>
             {
@@ -104,28 +104,40 @@ public class ChatService : IDisposable
                 chromeArgs.Add("--headless=new");
             }
 
-            _context = await _playwright.Chromium.LaunchPersistentContextAsync(
-                _profilePath,
-                new BrowserTypeLaunchPersistentContextOptions
-                {
-                    Headless = requestHeadless,
-                    // Set a standard viewport size to ensure layouts render correctly
-                    ViewportSize = new ViewportSize { Width = 1280, Height = 720 },
-                    // Hide the automation banner so sites don't block us
-                    IgnoreDefaultArgs = new[] { "--enable-automation" },
-                    Args = chromeArgs.ToArray()
-                }
-            );
-
-            await _context.GrantPermissionsAsync(new[]
+            IBrowserContext context = null!;
+            try
             {
-                "clipboard-read",
-                "clipboard-write",
-                "storage-access"
-            });
+                context = await playwright.Chromium.LaunchPersistentContextAsync(
+                    _profilePath,
+                    new BrowserTypeLaunchPersistentContextOptions
+                    {
+                        Headless = requestHeadless,
+                        // Set a standard viewport size to ensure layouts render correctly
+                        ViewportSize = new ViewportSize { Width = 1280, Height = 720 },
+                        // Hide the automation banner so sites don't block us
+                        IgnoreDefaultArgs = new[] { "--enable-automation" },
+                        Args = chromeArgs.ToArray()
+                    }
+                );
 
-            // Reuse the tab that the persistent context opens automatically
-            _page = _context.Pages[0];
+                await context.GrantPermissionsAsync(new[]
+                {
+                    "clipboard-read",
+                    "clipboard-write",
+                    "storage-access"
+                });
+
+                _page = context.Pages.FirstOrDefault() ?? await context.NewPageAsync();
+            }
+            catch
+            {
+                try { if (context != null) await context.CloseAsync(); } catch { }
+                playwright.Dispose();
+                throw;
+            }
+
+            _playwright = playwright;
+            _context = context;
             _stateOfBrowser = requestHeadless;
         }
     }
@@ -196,7 +208,7 @@ public class ChatService : IDisposable
                 Timeout = 3000 
             });
         }
-        catch (TimeoutException)
+        catch (Microsoft.Playwright.TimeoutException)
         {
             var menuBtn = _page.Locator("[data-test-id=\"side-nav-menu-button\"]");
             if (await menuBtn.CountAsync() > 0 && await menuBtn.IsVisibleAsync())
@@ -275,7 +287,7 @@ public class ChatService : IDisposable
                 Timeout = 3000 
             });
         }
-        catch (TimeoutException)
+        catch (Microsoft.Playwright.TimeoutException)
         {
             var menuBtn = _page.Locator("[data-test-id=\"side-nav-menu-button\"]");
             if (await menuBtn.CountAsync() > 0 && await menuBtn.IsVisibleAsync())
@@ -474,19 +486,27 @@ public class ChatService : IDisposable
             new PageWaitForResponseOptions { Timeout = 120000 });
 
         // Type and send
-        await textBox.First.ClickAsync();
-        await textBox.First.FillAsync(message);
+        try
+        {
+            await textBox.First.ClickAsync();
+            await textBox.First.FillAsync(message);
 
-        ILocator textButton = _page.GetByRole(AriaRole.Button, new() { Name = "Send message", Exact = false });
-        if (await textButton.CountAsync() == 0)
-            textButton = _page.GetByRole(AriaRole.Button, new() { Name = "Send", Exact = false });
-        if (await textButton.CountAsync() == 0)
-            textButton = _page.Locator("button[aria-label*='Send' i]");
+            ILocator textButton = _page.GetByRole(AriaRole.Button, new() { Name = "Send message", Exact = false });
+            if (await textButton.CountAsync() == 0)
+                textButton = _page.GetByRole(AriaRole.Button, new() { Name = "Send", Exact = false });
+            if (await textButton.CountAsync() == 0)
+                textButton = _page.Locator("button[aria-label*='Send' i]");
 
-        if (await textButton.CountAsync() > 0)
-            await textButton.First.ClickAsync();
-        else
-            await textBox.First.PressAsync("Enter");
+            if (await textButton.CountAsync() > 0)
+                await textButton.First.ClickAsync();
+            else
+                await textBox.First.PressAsync("Enter");
+        }
+        catch
+        {
+            _ = responseTask.ContinueWith(t => { _ = t.Exception; }, TaskContinuationOptions.OnlyOnFaulted);
+            throw;
+        }
 
         // Wait for the StreamGenerate response
         IResponse streamResp;
@@ -494,7 +514,7 @@ public class ChatService : IDisposable
         {
             streamResp = await responseTask;
         }
-        catch (TimeoutException)
+        catch (Microsoft.Playwright.TimeoutException)
         {
             return "Error: Gemini did not respond within 120 seconds.";
         }
